@@ -61,7 +61,7 @@ RequestAircraft.OnServerInvoke = function(Player, AircraftName)
 
 	if not AeroServer.AddTask(Player, Aircraft) then
 		Aircraft:Destroy()
-		return false, "Aircraft setup failed: Wings.Wing1 and Wings.Wing2 must be BaseParts"
+		return false, "Aircraft setup failed: check that both wings are BaseParts welded or constrained to the PrimaryPart assembly"
 	end
 
 	return true, "Aircraft spawned", Aircraft

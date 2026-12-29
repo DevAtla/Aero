@@ -12,23 +12,33 @@ local Tasks = {}
 local PlayerAircrafts = {}
 
 local THROTTLE_RATE = 0.25
+
+-- Roblox units: 1 stud = 0.28 m and 1 RMU = 21.952 kg.
+-- Aerodynamics use SI units; physics actuators use RMU/stud-based units.
 local STUDS_TO_METERS = 0.28
-local NEWTONS_TO_ROBLOX_FORCE = 1 / STUDS_TO_METERS
-local NEWTON_METERS_TO_ROBLOX_TORQUE = 1 / (STUDS_TO_METERS * STUDS_TO_METERS)
+local KILOGRAMS_PER_RMU = 21.952
+local NEWTONS_TO_ROBLOX_FORCE = 1 / (KILOGRAMS_PER_RMU * STUDS_TO_METERS)
+local ROBLOX_TORQUE_TO_NEWTON_METERS = KILOGRAMS_PER_RMU * STUDS_TO_METERS ^ 2
+
+local EARTH_GRAVITY = 9.81
+local EARTH_GRAVITY_STUDS = EARTH_GRAVITY / STUDS_TO_METERS
 
 local MAX_SPEED = 300
 local ACCELERATION = 50
-local BODY_DRAG_COEFFICIENT = ACCELERATION / (MAX_SPEED * MAX_SPEED)
+local MINIMUM_SPEED_MARGIN = 1.35
 
--- Simplified elevator authority and pitch-rate damping.
--- These coefficients create an aerodynamic pitching moment without
--- requiring a separately modelled movable elevator part.
-local PITCH_CONTROL_MOMENT_COEFFICIENT = 0.025
-local PITCH_DAMPING_COEFFICIENT = 0.02
+-- Pitch input requests a bounded target pitch rate. The controller converts
+-- rate error to angular acceleration, then multiplies by pitch inertia.
+-- Pitch inertia is in RMU*stud^2; angular acceleration is in rad/s^2.
+local PITCH_REFERENCE_DYNAMIC_PRESSURE = 1000
+local PITCH_CONTROL_RATE = math.rad(4)
+local MAX_PITCH_RATE = math.rad(8)
+local PITCH_RATE_RESPONSE = 8
+local MAX_PITCH_ACCELERATION = math.rad(30)
 
 local DEBUG_PHYSICS = true
 
-local function CreateForce(Part, Name)
+local function CreateForce(Part, Name, ApplyAtCenterOfMass)
 	local Attachment = Instance.new("Attachment")
 	Attachment.Name = Name .. "Attachment"
 	Attachment.Parent = Part
@@ -37,7 +47,7 @@ local function CreateForce(Part, Name)
 	Force.Name = Name
 	Force.Attachment0 = Attachment
 	Force.RelativeTo = Enum.ActuatorRelativeTo.World
-	Force.ApplyAtCenterOfMass = true
+	Force.ApplyAtCenterOfMass = ApplyAtCenterOfMass == true
 	Force.Force = Vector3.zero
 	Force.Parent = Part
 
@@ -52,11 +62,45 @@ local function CreatePitchTorque(Root)
 	local Torque = Instance.new("Torque")
 	Torque.Name = "PitchControlTorque"
 	Torque.Attachment0 = Attachment
-	Torque.RelativeTo = Enum.ActuatorRelativeTo.Attachment0
+	Torque.RelativeTo = Enum.ActuatorRelativeTo.World
 	Torque.Torque = Vector3.zero
 	Torque.Parent = Root
 
 	return Torque
+end
+
+local function CalculatePitchInertia(Aircraft, Root)
+	local PitchAxis = Root.CFrame.RightVector
+	local CenterOfMass = Root.AssemblyCenterOfMass
+	local Inertia = 0
+	local AssemblyRoot = Root.AssemblyRootPart
+
+	for _, Part in ipairs(Aircraft:GetDescendants()) do
+		if Part:IsA("BasePart") and Part.AssemblyRootPart == AssemblyRoot then
+			local PartMass = Part:GetMass()
+			if PartMass > 0 and PartMass < math.huge then
+				local Size = Part.Size
+				local PartRight = Part.CFrame.RightVector
+				local PartUp = Part.CFrame.UpVector
+				local PartLook = Part.CFrame.LookVector
+
+				-- Project each part's box inertia onto the aircraft pitch axis.
+				local PartInertia = PartMass / 12 * (
+					(Size.Y * Size.Y + Size.Z * Size.Z) * PartRight:Dot(PitchAxis) ^ 2
+					+ (Size.X * Size.X + Size.Z * Size.Z) * PartUp:Dot(PitchAxis) ^ 2
+					+ (Size.X * Size.X + Size.Y * Size.Y) * PartLook:Dot(PitchAxis) ^ 2
+				)
+
+				-- Parallel-axis contribution from the part center to assembly COM.
+				local Offset = Part.Position - CenterOfMass
+				local ParallelAxisInertia = PartMass * Offset:Cross(PitchAxis).Magnitude ^ 2
+
+				Inertia += PartInertia + ParallelAxisInertia
+			end
+		end
+	end
+
+	return Inertia
 end
 
 local function ConfigureLandingGear(Aircraft)
@@ -102,8 +146,6 @@ local function CalculateWing(Aircraft, Wing)
 		WingForward, RelativeWind, WingUp, WingRight
 	)
 
-	-- Lift is normal to the airflow and points toward the wing's upper
-	-- surface. The signed lift coefficient determines its direction.
 	local LiftDirection = WingUp - RelativeWind * WingUp:Dot(RelativeWind)
 	if LiftDirection.Magnitude > 1e-4 then
 		LiftDirection = LiftDirection.Unit
@@ -117,12 +159,7 @@ local function CalculateWing(Aircraft, Wing)
 	return Results, LiftDirection
 end
 
-local function UpdatePitchControl(Task, Root, Wing1, Wing2, Wing1Results, Wing2Results)
-	if not Wing1 or not Wing2 then
-		Task.PitchTorque.Torque = Vector3.zero
-		return 0, 0, 0
-	end
-
+local function UpdatePitchControl(Task, Root, Wing1Results, Wing2Results)
 	local DynamicPressure = 0
 	local ResultCount = 0
 
@@ -133,34 +170,38 @@ local function UpdatePitchControl(Task, Root, Wing1, Wing2, Wing1Results, Wing2R
 		end
 	end
 
-	if ResultCount == 0 then
-		Task.PitchTorque.Torque = Vector3.zero
-		return 0, 0, 0
+	if ResultCount > 0 then
+		DynamicPressure /= ResultCount
 	end
 
-	DynamicPressure /= ResultCount
+	-- AssemblyAngularVelocity is in world-space radians per second.
+	-- Project it onto the aircraft's local pitch axis.
+	local PitchAxis = Root.CFrame.RightVector
+	local PitchRate = Root.AssemblyAngularVelocity:Dot(PitchAxis)
 
-	local WingArea = Aerodynamics.GetS({Wing1, Wing2})
-	local MeanChord = ((Wing1.Size.Z + Wing2.Size.Z) * 0.5) * STUDS_TO_METERS
+	-- With no airflow, the target rate becomes zero. The controller still
+	-- damps existing rotation instead of allowing an uncontrolled spin.
+	local PressureScale = math.sqrt(
+		math.max(DynamicPressure, 0) / PITCH_REFERENCE_DYNAMIC_PRESSURE
+	)
+	local TargetPitchRate = math.clamp(
+		Task.PitchInput * PITCH_CONTROL_RATE * PressureScale,
+		-MAX_PITCH_RATE,
+		MAX_PITCH_RATE
+	)
 
-	-- Roblox's angular velocity is expressed in radians per second.
-	-- Positive local X torque raises the nose for this aircraft axis setup.
-	local PitchRate = Root.AssemblyAngularVelocity:Dot(Root.CFrame.RightVector)
+	local DesiredPitchAcceleration = math.clamp(
+		(TargetPitchRate - PitchRate) * PITCH_RATE_RESPONSE,
+		-MAX_PITCH_ACCELERATION,
+		MAX_PITCH_ACCELERATION
+	)
 
-	local PitchMoment =
-		DynamicPressure
-		* WingArea
-		* MeanChord
-		* (
-			PITCH_CONTROL_MOMENT_COEFFICIENT * Task.PitchInput
-			- PITCH_DAMPING_COEFFICIENT * PitchRate
-		)
+	-- RMU*stud^2 * rad/s^2 = Roblox torque units. Convert to N*m for logs.
+	local RobloxPitchMoment = Task.PitchInertia * DesiredPitchAcceleration
+	Task.PitchTorque.Torque = PitchAxis * RobloxPitchMoment
 
-	-- Convert N*m to Roblox force*stud units.
-	local RobloxPitchMoment = PitchMoment * NEWTON_METERS_TO_ROBLOX_TORQUE
-	Task.PitchTorque.Torque = Vector3.new(RobloxPitchMoment, 0, 0)
-
-	return PitchMoment, PitchRate, DynamicPressure
+	local PitchMomentNewtons = RobloxPitchMoment * ROBLOX_TORQUE_TO_NEWTON_METERS
+	return PitchMomentNewtons, PitchRate, DynamicPressure, TargetPitchRate
 end
 
 local function UpdateAircraft(Task, DeltaTime)
@@ -177,6 +218,23 @@ local function UpdateAircraft(Task, DeltaTime)
 	local Velocity = Root.AssemblyLinearVelocity
 	local Speed = Velocity.Magnitude
 	local Mass = Root.AssemblyMass
+	local MassKilograms = Mass * KILOGRAMS_PER_RMU
+	local WeightNewtons = MassKilograms * EARTH_GRAVITY
+	local Altitude = math.max(0, Aircraft:GetPivot().Position.Y * STUDS_TO_METERS)
+	local AirDensity = Aerodynamics.GetRHO(Altitude)
+	local StallSpeedMetersPerSecond = Aerodynamics.GetStallSpeed(
+		WeightNewtons, Task.WingArea, AirDensity
+	)
+	local TargetSpeedStudsPerSecond = math.max(
+		MAX_SPEED,
+		(StallSpeedMetersPerSecond / STUDS_TO_METERS) * MINIMUM_SPEED_MARGIN
+	)
+	local BodyDragCoefficient = ACCELERATION / (TargetSpeedStudsPerSecond * TargetSpeedStudsPerSecond)
+
+	-- Roblox's world gravity is in studs/s^2. Compensate only this aircraft
+	-- so its net gravity is 9.81 m/s^2 without changing the whole experience.
+	Task.GravityCompensationForce.Force = Vector3.yAxis
+		* Mass * (workspace.Gravity - EARTH_GRAVITY_STUDS)
 
 	Task.Throttle = math.clamp(
 		Task.Throttle + Task.ThrottleInput * THROTTLE_RATE * DeltaTime,
@@ -188,7 +246,7 @@ local function UpdateAircraft(Task, DeltaTime)
 
 	if Speed > 0.1 then
 		Task.BodyDragForce.Force =
-			-Velocity.Unit * Mass * BODY_DRAG_COEFFICIENT * Speed * Speed
+			-Velocity.Unit * Mass * BodyDragCoefficient * Speed * Speed
 	else
 		Task.BodyDragForce.Force = Vector3.zero
 	end
@@ -203,8 +261,8 @@ local function UpdateAircraft(Task, DeltaTime)
 	Task.Wing1Force.Force = Vector3.zero
 	Task.Wing2Force.Force = Vector3.zero
 
-	local TotalVerticalLift = 0
-	local TotalLiftMagnitude = 0
+	local TotalVerticalLiftNewtons = 0
+	local TotalLiftMagnitudeNewtons = 0
 
 	local function ApplyWingForce(ForceObject, Wing, Results, LiftDirection)
 		if not Results or not Wing then
@@ -219,31 +277,38 @@ local function UpdateAircraft(Task, DeltaTime)
 			Drag = -WingVelocity.Unit * Results.Drag
 		end
 
-		-- Aerodynamic forces are calculated in SI units. Roblox forces
-		-- use kg*stud/s^2, so divide Newtons by meters per stud.
+		-- Forces are calculated in newtons. Convert them to RMU*stud/s^2
+		-- before applying them; keep the wing-centre moment arm.
 		ForceObject.Force = (Lift + Drag) * NEWTONS_TO_ROBLOX_FORCE
-		TotalVerticalLift += Lift.Y * NEWTONS_TO_ROBLOX_FORCE
-		TotalLiftMagnitude += Results.Lift
+		TotalVerticalLiftNewtons += Lift.Y
+		TotalLiftMagnitudeNewtons += math.abs(Results.Lift)
 	end
 
 	ApplyWingForce(Task.Wing1Force, Wing1, Wing1Results, Wing1LiftDirection)
 	ApplyWingForce(Task.Wing2Force, Wing2, Wing2Results, Wing2LiftDirection)
 
-	local PitchMoment, PitchRate, DynamicPressure =
-		UpdatePitchControl(Task, Root, Wing1, Wing2, Wing1Results, Wing2Results)
+	local PitchMoment, PitchRate, DynamicPressure, TargetPitchRate =
+		UpdatePitchControl(Task, Root, Wing1Results, Wing2Results)
 
 	if DEBUG_PHYSICS then
-		local Weight = Mass * workspace.Gravity
-		local LiftRatio = Weight > 0 and TotalVerticalLift / Weight or 0
-		local AoA = Wing1Results and math.deg(Wing1Results.AoA) or 0
-		local CL = Wing1Results and Wing1Results.LiftCoefficient or 0
+		local VerticalLiftNewtons = TotalVerticalLiftNewtons
+		local LiftRatio = WeightNewtons > 0
+			and VerticalLiftNewtons / WeightNewtons
+			or 0
+		local AirspeedMetersPerSecond = Speed * STUDS_TO_METERS
+		local AoA1 = Wing1Results and math.deg(Wing1Results.AoA) or 0
+		local AoA2 = Wing2Results and math.deg(Wing2Results.AoA) or 0
+		local CL1 = Wing1Results and Wing1Results.LiftCoefficient or 0
+		local CL2 = Wing2Results and Wing2Results.LiftCoefficient or 0
 		local Pitch = math.deg(math.asin(math.clamp(Root.CFrame.LookVector.Y, -1, 1)))
 
 		print(string.format(
-			"[Aero] Speed=%.1f Throttle=%.2f Lift=%.1fN VerticalLift=%.1f Weight=%.1f Ratio=%.3f AoA=%.2f CL=%.2f Pitch=%.2f Vy=%.1f PitchInput=%.0f PitchMoment=%.1fNm PitchRate=%.3f q=%.1f",
-			Speed, Task.Throttle, TotalLiftMagnitude, TotalVerticalLift,
-			Weight, LiftRatio, AoA, CL, Pitch, Velocity.Y,
-			Task.PitchInput, PitchMoment, PitchRate, DynamicPressure
+			"[Aero] Speed=%.1fstud/s Airspeed=%.1fm/s Mass=%.1fkg WingArea=%.2fm^2 StallSpeed=%.1fm/s TargetSpeed=%.1fstud/s Throttle=%.2f Lift=%.1fN VerticalLift=%.1fN Weight=%.1fN Ratio=%.3f AoA1=%.2fdeg CL1=%.2f AoA2=%.2fdeg CL2=%.2f Pitch=%.2fdeg Vy=%.1fstud/s PitchInput=%.0f PitchMoment=%.1fNm PitchRate=%.2fdeg/s TargetPitchRate=%.2fdeg/s q=%.1fPa",
+			Speed, AirspeedMetersPerSecond, MassKilograms, Task.WingArea,
+			StallSpeedMetersPerSecond, TargetSpeedStudsPerSecond, Task.Throttle,
+			TotalLiftMagnitudeNewtons, VerticalLiftNewtons, WeightNewtons, LiftRatio,
+			AoA1, CL1, AoA2, CL2, Pitch, Velocity.Y, Task.PitchInput, PitchMoment,
+			math.deg(PitchRate), math.deg(TargetPitchRate), DynamicPressure
 		))
 	end
 
@@ -285,6 +350,9 @@ function AeroServer.CreateAircraft(Player, AircraftName)
 	end
 
 	Aircraft.Parent = WorkspaceFolder
+	Aircraft.ModelStreamingMode = Enum.ModelStreamingMode.PersistentPerPlayer
+	Aircraft:AddPersistentPlayer(Player)
+
 	local Root = Aircraft.PrimaryPart
 
 	local CanSetOwnership = Root:CanSetNetworkOwnership()
@@ -311,10 +379,33 @@ function AeroServer.AddTask(Player, Aircraft)
 		return false
 	end
 
+	local Root = Aircraft.PrimaryPart
+	if Root.Anchored then
+		warn("Aero: Aircraft PrimaryPart is anchored; physics cannot move the aircraft.")
+		return false
+	end
+
+	if Wing1.AssemblyRootPart ~= Root.AssemblyRootPart
+		or Wing2.AssemblyRootPart ~= Root.AssemblyRootPart then
+		warn("Aero: Wing1 and Wing2 must be welded or constrained into the PrimaryPart assembly.")
+		return false
+	end
+
 	AeroServer.RemoveTask(Player)
 	ConfigureLandingGear(Aircraft)
 
-	local Root = Aircraft.PrimaryPart
+	local WingArea = Aerodynamics.GetS({Wing1, Wing2})
+	if WingArea <= 0 or WingArea == math.huge then
+		warn("Aero: Wing reference area must be greater than zero.")
+		return false
+	end
+
+	local PitchInertia = CalculatePitchInertia(Aircraft, Root)
+	if PitchInertia <= 0 or PitchInertia == math.huge then
+		warn("Aero: Could not calculate a valid pitch inertia for the aircraft assembly.")
+		return false
+	end
+
 	local Task = {
 		Aircraft = Aircraft,
 		Throttle = 0,
@@ -324,10 +415,13 @@ function AeroServer.AddTask(Player, Aircraft)
 		PitchInput = 0,
 		PitchUpDown = false,
 		PitchDownDown = false,
-		ThrustForce = CreateForce(Root, "ThrustForce"),
-		BodyDragForce = CreateForce(Root, "BodyDragForce"),
-		Wing1Force = CreateForce(Wing1, "Wing1AerodynamicForce"),
-		Wing2Force = CreateForce(Wing2, "Wing2AerodynamicForce"),
+		PitchInertia = PitchInertia,
+		WingArea = WingArea,
+		GravityCompensationForce = CreateForce(Root, "GravityCompensationForce", true),
+		ThrustForce = CreateForce(Root, "ThrustForce", true),
+		BodyDragForce = CreateForce(Root, "BodyDragForce", true),
+		Wing1Force = CreateForce(Wing1, "Wing1AerodynamicForce", true),
+		Wing2Force = CreateForce(Wing2, "Wing2AerodynamicForce", true),
 		PitchTorque = CreatePitchTorque(Root),
 	}
 
