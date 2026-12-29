@@ -14,11 +14,19 @@ local PlayerAircrafts = {}
 local THROTTLE_RATE = 0.25
 local STUDS_TO_METERS = 0.28
 local NEWTONS_TO_ROBLOX_FORCE = 1 / STUDS_TO_METERS
+local NEWTON_METERS_TO_ROBLOX_TORQUE = 1 / (STUDS_TO_METERS * STUDS_TO_METERS)
 
 local MAX_SPEED = 300
 local ACCELERATION = 50
 local BODY_DRAG_COEFFICIENT = ACCELERATION / (MAX_SPEED * MAX_SPEED)
-local DEBUG_PHYSICS = false
+
+-- Simplified elevator authority and pitch-rate damping.
+-- These coefficients create an aerodynamic pitching moment without
+-- requiring a separately modelled movable elevator part.
+local PITCH_CONTROL_MOMENT_COEFFICIENT = 0.025
+local PITCH_DAMPING_COEFFICIENT = 0.02
+
+local DEBUG_PHYSICS = true
 
 local function CreateForce(Part, Name)
 	local Attachment = Instance.new("Attachment")
@@ -34,6 +42,21 @@ local function CreateForce(Part, Name)
 	Force.Parent = Part
 
 	return Force
+end
+
+local function CreatePitchTorque(Root)
+	local Attachment = Instance.new("Attachment")
+	Attachment.Name = "PitchTorqueAttachment"
+	Attachment.Parent = Root
+
+	local Torque = Instance.new("Torque")
+	Torque.Name = "PitchControlTorque"
+	Torque.Attachment0 = Attachment
+	Torque.RelativeTo = Enum.ActuatorRelativeTo.Attachment0
+	Torque.Torque = Vector3.zero
+	Torque.Parent = Root
+
+	return Torque
 end
 
 local function ConfigureLandingGear(Aircraft)
@@ -79,9 +102,8 @@ local function CalculateWing(Aircraft, Wing)
 		WingForward, RelativeWind, WingUp, WingRight
 	)
 
-	-- The lift normal is perpendicular to airflow and points toward
-	-- the wing's upper surface. The signed lift coefficient determines
-	-- whether the resulting force points up or down.
+	-- Lift is normal to the airflow and points toward the wing's upper
+	-- surface. The signed lift coefficient determines its direction.
 	local LiftDirection = WingUp - RelativeWind * WingUp:Dot(RelativeWind)
 	if LiftDirection.Magnitude > 1e-4 then
 		LiftDirection = LiftDirection.Unit
@@ -93,6 +115,52 @@ local function CalculateWing(Aircraft, Wing)
 	end
 
 	return Results, LiftDirection
+end
+
+local function UpdatePitchControl(Task, Root, Wing1, Wing2, Wing1Results, Wing2Results)
+	if not Wing1 or not Wing2 then
+		Task.PitchTorque.Torque = Vector3.zero
+		return 0, 0, 0
+	end
+
+	local DynamicPressure = 0
+	local ResultCount = 0
+
+	for _, Results in ipairs({Wing1Results, Wing2Results}) do
+		if Results then
+			DynamicPressure += Results.DynamicPressure
+			ResultCount += 1
+		end
+	end
+
+	if ResultCount == 0 then
+		Task.PitchTorque.Torque = Vector3.zero
+		return 0, 0, 0
+	end
+
+	DynamicPressure /= ResultCount
+
+	local WingArea = Aerodynamics.GetS({Wing1, Wing2})
+	local MeanChord = ((Wing1.Size.Z + Wing2.Size.Z) * 0.5) * STUDS_TO_METERS
+
+	-- Roblox's angular velocity is expressed in radians per second.
+	-- Positive local X torque raises the nose for this aircraft axis setup.
+	local PitchRate = Root.AssemblyAngularVelocity:Dot(Root.CFrame.RightVector)
+
+	local PitchMoment =
+		DynamicPressure
+		* WingArea
+		* MeanChord
+		* (
+			PITCH_CONTROL_MOMENT_COEFFICIENT * Task.PitchInput
+			- PITCH_DAMPING_COEFFICIENT * PitchRate
+		)
+
+	-- Convert N*m to Roblox force*stud units.
+	local RobloxPitchMoment = PitchMoment * NEWTON_METERS_TO_ROBLOX_TORQUE
+	Task.PitchTorque.Torque = Vector3.new(RobloxPitchMoment, 0, 0)
+
+	return PitchMoment, PitchRate, DynamicPressure
 end
 
 local function UpdateAircraft(Task, DeltaTime)
@@ -151,9 +219,8 @@ local function UpdateAircraft(Task, DeltaTime)
 			Drag = -WingVelocity.Unit * Results.Drag
 		end
 
-		-- Aerodynamic calculations use SI units (Newtons and m/s).
-		-- Roblox forces use kg*stud/s^2, so convert N by dividing
-		-- by meters per stud (0.28), not by an empirical scale factor.
+		-- Aerodynamic forces are calculated in SI units. Roblox forces
+		-- use kg*stud/s^2, so divide Newtons by meters per stud.
 		ForceObject.Force = (Lift + Drag) * NEWTONS_TO_ROBLOX_FORCE
 		TotalVerticalLift += Lift.Y * NEWTONS_TO_ROBLOX_FORCE
 		TotalLiftMagnitude += Results.Lift
@@ -161,6 +228,9 @@ local function UpdateAircraft(Task, DeltaTime)
 
 	ApplyWingForce(Task.Wing1Force, Wing1, Wing1Results, Wing1LiftDirection)
 	ApplyWingForce(Task.Wing2Force, Wing2, Wing2Results, Wing2LiftDirection)
+
+	local PitchMoment, PitchRate, DynamicPressure =
+		UpdatePitchControl(Task, Root, Wing1, Wing2, Wing1Results, Wing2Results)
 
 	if DEBUG_PHYSICS then
 		local Weight = Mass * workspace.Gravity
@@ -170,9 +240,10 @@ local function UpdateAircraft(Task, DeltaTime)
 		local Pitch = math.deg(math.asin(math.clamp(Root.CFrame.LookVector.Y, -1, 1)))
 
 		print(string.format(
-			"[Aero] Speed=%.1f Throttle=%.2f Lift=%.1fN VerticalLift=%.1f Weight=%.1f Ratio=%.3f AoA=%.2f CL=%.2f Pitch=%.2f Vy=%.1f",
+			"[Aero] Speed=%.1f Throttle=%.2f Lift=%.1fN VerticalLift=%.1f Weight=%.1f Ratio=%.3f AoA=%.2f CL=%.2f Pitch=%.2f Vy=%.1f PitchInput=%.0f PitchMoment=%.1fNm PitchRate=%.3f q=%.1f",
 			Speed, Task.Throttle, TotalLiftMagnitude, TotalVerticalLift,
-			Weight, LiftRatio, AoA, CL, Pitch, Velocity.Y
+			Weight, LiftRatio, AoA, CL, Pitch, Velocity.Y,
+			Task.PitchInput, PitchMoment, PitchRate, DynamicPressure
 		))
 	end
 
@@ -250,10 +321,14 @@ function AeroServer.AddTask(Player, Aircraft)
 		ThrottleInput = 0,
 		IncreaseThrottleDown = false,
 		DecreaseThrottleDown = false,
+		PitchInput = 0,
+		PitchUpDown = false,
+		PitchDownDown = false,
 		ThrustForce = CreateForce(Root, "ThrustForce"),
 		BodyDragForce = CreateForce(Root, "BodyDragForce"),
 		Wing1Force = CreateForce(Wing1, "Wing1AerodynamicForce"),
 		Wing2Force = CreateForce(Wing2, "Wing2AerodynamicForce"),
+		PitchTorque = CreatePitchTorque(Root),
 	}
 
 	Tasks[Player] = Task
@@ -280,6 +355,10 @@ function AeroServer.SetThrottleInput(Player, Action, IsDown)
 		Task.IncreaseThrottleDown = IsDown
 	elseif Action == "DecreaseThrottle" then
 		Task.DecreaseThrottleDown = IsDown
+	elseif Action == "PitchUp" then
+		Task.PitchUpDown = IsDown
+	elseif Action == "PitchDown" then
+		Task.PitchDownDown = IsDown
 	else
 		return
 	end
@@ -287,6 +366,10 @@ function AeroServer.SetThrottleInput(Player, Action, IsDown)
 	Task.ThrottleInput =
 		(Task.IncreaseThrottleDown and 1 or 0)
 		- (Task.DecreaseThrottleDown and 1 or 0)
+
+	Task.PitchInput =
+		(Task.PitchUpDown and 1 or 0)
+		- (Task.PitchDownDown and 1 or 0)
 end
 
 function AeroServer.GetTask(Player)

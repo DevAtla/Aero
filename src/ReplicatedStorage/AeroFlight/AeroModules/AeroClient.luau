@@ -17,10 +17,18 @@ local TextLabel = nil
 local Actions = {
 	[Enum.KeyCode.W] = "IncreaseThrottle",
 	[Enum.KeyCode.S] = "DecreaseThrottle",
+	[Enum.KeyCode.Up] = "PitchUp",
+	[Enum.KeyCode.Down] = "PitchDown",
 }
 
 local function SendInput(Action, IsDown)
 	ThrottleInput:FireServer(Action, IsDown)
+end
+
+local function ReleaseAllInputs()
+	for _, Action in pairs(Actions) do
+		SendInput(Action, false)
+	end
 end
 
 local function DisconnectConnections()
@@ -65,8 +73,7 @@ function AeroClient.AddTask(ServerAircraft)
 	end))
 
 	table.insert(Connections, UserInputService.WindowFocusReleased:Connect(function()
-		SendInput("IncreaseThrottle", false)
-		SendInput("DecreaseThrottle", false)
+		ReleaseAllInputs()
 	end))
 
 	table.insert(Connections, RunService.RenderStepped:Connect(function()
@@ -88,14 +95,16 @@ function AeroClient.AddTask(ServerAircraft)
 
 		if TextLabel then
 			local Speed = math.round(Root.AssemblyLinearVelocity.Magnitude)
-			TextLabel.Text = string.format("Throttle: Server controlled | Speed: %d", Speed)
+			TextLabel.Text = string.format(
+				"Throttle: Server controlled | Speed: %d | Pitch: Up/Down",
+				Speed
+			)
 		end
 	end))
 end
 
 function AeroClient.Stop()
-	SendInput("IncreaseThrottle", false)
-	SendInput("DecreaseThrottle", false)
+	ReleaseAllInputs()
 	DisconnectConnections()
 	Aircraft = nil
 	TextLabel = nil
