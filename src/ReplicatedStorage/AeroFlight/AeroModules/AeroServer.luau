@@ -36,9 +36,15 @@ local MAX_PITCH_RATE = math.rad(8)
 local PITCH_RATE_RESPONSE = 8
 local MAX_PITCH_ACCELERATION = math.rad(30)
 
--- Prevent rotation during the low-speed ground roll, but allow rotation
--- to continue while the main gear remains in contact with the runway.
+-- Prevent rotation during the low-speed ground roll. Once enabled, ground
+-- pitch input targets the AoA required to support the aircraft's weight.
 local GROUND_PITCH_ENABLE_SPEED_FACTOR = 0.95
+local GROUND_LIFT_MARGIN = 1.05
+local GROUND_AOA_RESPONSE = 2
+local GROUND_MINIMUM_AOA = math.rad(2)
+local GROUND_MAXIMUM_AOA = math.rad(12)
+local ZERO_LIFT_ANGLE = math.rad(-2)
+local LIFT_CURVE_SLOPE = 2 * math.pi
 
 local DEBUG_PHYSICS = true
 local DEBUG_INTERVAL = 0.1
@@ -277,7 +283,10 @@ local function IsAircraftGrounded(Task)
 	return false
 end
 
-local function UpdatePitchControl(Task, Root, Wing1, Wing1Results, Wing2Results, Airspeed, StallSpeed)
+local function UpdatePitchControl(
+	Task, Root, Wing1, Wing1Results, Wing2Results,
+	Airspeed, StallSpeed, WeightNewtons, AerodynamicPitchMomentNewtons
+)
 	local DynamicPressure = 0
 	local ResultCount = 0
 
@@ -309,7 +318,7 @@ local function UpdatePitchControl(Task, Root, Wing1, Wing1Results, Wing2Results,
 
 	-- AssemblyAngularVelocity is in world-space radians per second.
 	-- Project it onto the aircraft's local pitch axis.
-	local PitchAxis = Root.CFrame.RightVector
+	local PitchAxis = -Wing1.CFrame.RightVector
 	local PitchRate = Root.AssemblyAngularVelocity:Dot(PitchAxis)
 
 	-- With no airflow, the target rate becomes zero. The controller still
@@ -317,11 +326,61 @@ local function UpdatePitchControl(Task, Root, Wing1, Wing1Results, Wing2Results,
 	local PressureScale = math.sqrt(
 		math.max(DynamicPressure, 0) / PITCH_REFERENCE_DYNAMIC_PRESSURE
 	)
-	local TargetPitchRate = math.clamp(
-		EffectivePitchInput * PITCH_CONTROL_RATE * PressureScale,
-		-MAX_PITCH_RATE,
-		MAX_PITCH_RATE
-	)
+	local TargetPitchRate
+	local GroundTargetAoA = nil
+
+	-- Keep the takeoff AoA controller active through the initial climb while
+	-- the pilot keeps holding pitch. Otherwise leaving the runway would
+	-- instantly switch back to an unlimited pitch-rate command.
+	if Grounded and EffectivePitchInput > 0 then
+		Task.GroundRotationActive = true
+	end
+	if Task.PitchInput <= 0 then
+		Task.GroundRotationActive = false
+	end
+
+	if Task.GroundRotationActive and Task.PitchInput > 0
+		and EffectivePitchInput > 0 then
+		-- Estimate the AoA needed for 105% of aircraft weight using the
+		-- combined main-wing and tail reference areas. This prevents the
+		-- ground input from commanding an unlimited nose-up rotation.
+		local EffectiveArea = math.max(Task.AerodynamicArea, 1)
+		local RequiredLiftCoefficient =
+			(WeightNewtons * GROUND_LIFT_MARGIN)
+			/ math.max(DynamicPressure * EffectiveArea, 1)
+
+		GroundTargetAoA = math.clamp(
+			RequiredLiftCoefficient / LIFT_CURVE_SLOPE + ZERO_LIFT_ANGLE,
+			GROUND_MINIMUM_AOA,
+			GROUND_MAXIMUM_AOA
+		)
+
+		local CurrentAoA = 0
+		local AoACount = 0
+		for _, Results in ipairs({Wing1Results, Wing2Results}) do
+			if Results then
+				CurrentAoA += Results.AoA
+				AoACount += 1
+			end
+		end
+
+		if AoACount > 0 then
+			CurrentAoA /= AoACount
+		end
+
+		local AoAError = GroundTargetAoA - CurrentAoA
+		TargetPitchRate = math.clamp(
+			AoAError * GROUND_AOA_RESPONSE,
+			-MAX_PITCH_RATE,
+			MAX_PITCH_RATE
+		)
+	else
+		TargetPitchRate = math.clamp(
+			EffectivePitchInput * PITCH_CONTROL_RATE * PressureScale,
+			-MAX_PITCH_RATE,
+			MAX_PITCH_RATE
+		)
+	end
 
 	local DesiredPitchAcceleration = math.clamp(
 		(TargetPitchRate - PitchRate) * PITCH_RATE_RESPONSE,
@@ -329,13 +388,40 @@ local function UpdatePitchControl(Task, Root, Wing1, Wing1Results, Wing2Results,
 		MAX_PITCH_ACCELERATION
 	)
 
-	-- RMU*stud^2 * rad/s^2 = Roblox torque units. Convert to N*m for logs.
-	local RobloxPitchMoment = Task.PitchInertia * DesiredPitchAcceleration
+	-- Counter the measured aerodynamic pitching moment while applying the
+	-- commanded angular acceleration. Without this feed-forward term, a zero
+	-- pitch-rate target produces zero control torque even when the wings and
+	-- stabilizers are actively pitching the aircraft nose-down or nose-up.
+	-- Convert the aerodynamic moment from N*m to Roblox torque units.
+	local AerodynamicPitchMomentRoblox =
+		AerodynamicPitchMomentNewtons / ROBLOX_TORQUE_TO_NEWTON_METERS
+	local RobloxPitchMoment =
+		Task.PitchInertia * DesiredPitchAcceleration - AerodynamicPitchMomentRoblox
+	-- Help the nose rotate around the main wheels during takeoff
+	if Grounded and Task.GroundRotationActive then
+		local MainGear = Vector3.zero
+		local Count = 0
+		for _, Contact in ipairs(Task.GroundContacts) do
+			if Contact.Name ~= "AeroGroundContact_FrontGear" then
+				MainGear += Contact.Position
+				Count += 1
+			end
+		end
+
+		if Count > 0 then
+			MainGear /= Count
+			local Forward = -Wing1.CFrame.LookVector
+			local FlatForward = Vector3.new(Forward.X, 0, Forward.Z).Unit
+			local Distance = (Root.AssemblyCenterOfMass - MainGear):Dot(FlatForward)
+			RobloxPitchMoment += Root.AssemblyMass * EARTH_GRAVITY_STUDS * math.max(Distance, 0)
+		end
+	end
+
 	Task.PitchTorque.Torque = PitchAxis * RobloxPitchMoment
 
 	local PitchMomentNewtons = RobloxPitchMoment * ROBLOX_TORQUE_TO_NEWTON_METERS
 	return PitchMomentNewtons, PitchRate, DynamicPressure, TargetPitchRate,
-		Grounded, PitchInputAllowed, PitchAngle
+		Grounded, PitchInputAllowed, PitchAngle, GroundTargetAoA
 end
 
 local function UpdateAircraft(Task, DeltaTime)
@@ -431,7 +517,7 @@ local function UpdateAircraft(Task, DeltaTime)
 
 		local OffsetMeters = (Surface.Position - Root.AssemblyCenterOfMass) * STUDS_TO_METERS
 		local SurfaceMoment = OffsetMeters:Cross(AerodynamicForceNewtons)
-		AerodynamicPitchMomentNewtons += SurfaceMoment:Dot(Root.CFrame.RightVector)
+		AerodynamicPitchMomentNewtons += SurfaceMoment:Dot(-Wing1.CFrame.RightVector)
 
 		TotalVerticalLiftNewtons += Lift.Y
 		TotalLiftMagnitudeNewtons += math.abs(Results.Lift)
@@ -446,10 +532,12 @@ local function UpdateAircraft(Task, DeltaTime)
 	ApplySurfaceForce(Task.Stabilizer1Force, Stabilizer1, Stabilizer1Results, Stabilizer1LiftDirection, true)
 	ApplySurfaceForce(Task.Stabilizer2Force, Stabilizer2, Stabilizer2Results, Stabilizer2LiftDirection, true)
 
-	local PitchMoment, PitchRate, DynamicPressure, TargetPitchRate, Grounded, PitchInputAllowed, PitchAngle =
+	local PitchMoment, PitchRate, DynamicPressure, TargetPitchRate,
+		Grounded, PitchInputAllowed, PitchAngle, GroundTargetAoA =
 		UpdatePitchControl(
 			Task, Root, Wing1, Wing1Results, Wing2Results,
-			AirspeedMetersPerSecond, StallSpeedMetersPerSecond
+			AirspeedMetersPerSecond, StallSpeedMetersPerSecond,
+			WeightNewtons, AerodynamicPitchMomentNewtons
 		)
 
 	Task.DebugAccumulator += DeltaTime
@@ -466,12 +554,14 @@ local function UpdateAircraft(Task, DeltaTime)
 		local Pitch = math.deg(PitchAngle)
 
 		print(string.format(
-			"[Aero] Speed=%.1fstud/s Airspeed=%.1fm/s Mass=%.1fkg WingArea=%.2fm^2 StallSpeed=%.1fm/s TargetSpeed=%.1fstud/s Throttle=%.2f Lift=%.1fN VerticalLift=%.1fN StabilizerLift=%.1fN Weight=%.1fN Ratio=%.3f AeroPitchMoment=%.1fNm AoA1=%.2fdeg CL1=%.2f AoA2=%.2fdeg CL2=%.2f Pitch=%.2fdeg Vy=%.1fstud/s PitchInput=%.0f PitchMoment=%.1fNm PitchRate=%.2fdeg/s TargetPitchRate=%.2fdeg/s q=%.1fPa Grounded=%s PitchAllowed=%s",
+			"[Aero] Speed=%.1fstud/s Airspeed=%.1fm/s Mass=%.1fkg WingArea=%.2fm^2 StallSpeed=%.1fm/s TargetSpeed=%.1fstud/s Throttle=%.2f Lift=%.1fN VerticalLift=%.1fN StabilizerLift=%.1fN Weight=%.1fN Ratio=%.3f AeroPitchMoment=%.1fNm AoA1=%.2fdeg CL1=%.2f AoA2=%.2fdeg CL2=%.2f Pitch=%.2fdeg GroundTargetAoA=%.2fdeg Vy=%.1fstud/s PitchInput=%.0f PitchMoment=%.1fNm PitchRate=%.2fdeg/s TargetPitchRate=%.2fdeg/s q=%.1fPa Grounded=%s PitchAllowed=%s",
 			Speed, AirspeedMetersPerSecond, MassKilograms, Task.WingArea,
 			StallSpeedMetersPerSecond, TargetSpeedStudsPerSecond, Task.Throttle,
 			TotalLiftMagnitudeNewtons, VerticalLiftNewtons, StabilizerVerticalLiftNewtons,
 			WeightNewtons, LiftRatio, AerodynamicPitchMomentNewtons,
-			AoA1, CL1, AoA2, CL2, Pitch, Velocity.Y, Task.PitchInput, PitchMoment,
+			AoA1, CL1, AoA2, CL2, Pitch,
+			GroundTargetAoA and math.deg(GroundTargetAoA) or 0,
+			Velocity.Y, Task.PitchInput, PitchMoment,
 			math.deg(PitchRate), math.deg(TargetPitchRate), DynamicPressure,
 			tostring(Grounded), tostring(PitchInputAllowed)
 		))
@@ -580,6 +670,15 @@ function AeroServer.AddTask(Player, Aircraft)
 	end
 
 	local WingArea = Aerodynamics.GetS({Wing1, Wing2})
+	local StabilizerArea = 0
+	if Stabilizer1 then
+		StabilizerArea += Aerodynamics.GetS({Stabilizer1})
+	end
+	if Stabilizer2 then
+		StabilizerArea += Aerodynamics.GetS({Stabilizer2})
+	end
+	local AerodynamicArea = WingArea + StabilizerArea
+
 	if WingArea <= 0 or WingArea == math.huge then
 		warn("Aero: Wing reference area must be greater than zero.")
 		return false
@@ -608,9 +707,11 @@ function AeroServer.AddTask(Player, Aircraft)
 		DecreaseThrottleDown = false,
 		PitchInput = 0,
 		PitchUpDown = false,
+		GroundRotationActive = false,
 		PitchDownDown = false,
 		PitchInertia = PitchInertia,
 		WingArea = WingArea,
+		AerodynamicArea = AerodynamicArea,
 		DebugAccumulator = 0,
 		GroundContacts = GroundContacts,
 		GroundRaycastParams = GroundRaycastParams,
