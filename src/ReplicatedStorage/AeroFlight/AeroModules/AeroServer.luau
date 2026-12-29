@@ -36,7 +36,12 @@ local MAX_PITCH_RATE = math.rad(8)
 local PITCH_RATE_RESPONSE = 8
 local MAX_PITCH_ACCELERATION = math.rad(30)
 
+-- Prevent rotation during the low-speed ground roll, but allow rotation
+-- to continue while the main gear remains in contact with the runway.
+local GROUND_PITCH_ENABLE_SPEED_FACTOR = 0.95
+
 local DEBUG_PHYSICS = true
+local DEBUG_INTERVAL = 0.1
 
 local function CreateForce(Part, Name, ApplyAtCenterOfMass)
 	local Attachment = Instance.new("Attachment")
@@ -103,22 +108,117 @@ local function CalculatePitchInertia(Aircraft, Root)
 	return Inertia
 end
 
-local function ConfigureLandingGear(Aircraft)
+local function ConfigureLandingGear(Aircraft, Root)
 	local LandingGear = Aircraft:FindFirstChild("LandingGear")
 	if not LandingGear then
-		return
+		warn("Aero: Aircraft has no LandingGear folder; cannot create ground-contact points.")
+		return false
 	end
+
+	-- The uploaded Fighter model uses rigid MeshParts for its visual landing
+	-- gear, not wheels or suspension. Disable mesh collisions and replace them
+	-- with small, predictable contact points at the gear's measured lower ends.
+	for _, Child in ipairs(Aircraft:GetChildren()) do
+		if Child:IsA("BasePart")
+			and string.sub(Child.Name, 1, #"AeroGroundContact_") == "AeroGroundContact_" then
+			Child:Destroy()
+		end
+	end
+
+	for _, Descendant in ipairs(Aircraft:GetDescendants()) do
+		if Descendant:IsA("BasePart") then
+			Descendant.CanCollide = false
+		end
+	end
+
+	local ConfiguredContacts = 0
+	local GroundContacts = {}
 
 	for _, GearName in ipairs({"FrontGear", "LeftGear", "RightGear"}) do
 		local Gear = LandingGear:FindFirstChild(GearName)
-		if Gear and Gear:IsA("BasePart") then
-			local Properties = Gear.CurrentPhysicalProperties
-			Gear.CustomPhysicalProperties = PhysicalProperties.new(
-				Properties.Density, 0, 0, 100, 100
-			)
-			Gear.CanCollide = true
+		if not Gear then
+			warn(string.format("Aero: Landing gear '%s' was not found.", GearName))
+			continue
 		end
+
+		local GearParts = {}
+		if Gear:IsA("BasePart") then
+			table.insert(GearParts, Gear)
+		end
+		for _, Descendant in ipairs(Gear:GetDescendants()) do
+			if Descendant:IsA("BasePart") then
+				table.insert(GearParts, Descendant)
+			end
+		end
+
+		if #GearParts == 0 then
+			warn(string.format("Aero: Landing gear '%s' contains no BaseParts.", GearName))
+			continue
+		end
+
+		-- Find the lowest BasePart in this gear assembly using its oriented
+		-- bounding-box height, so the proxy follows the model's real placement.
+		local LowestPart = nil
+		local LowestY = math.huge
+		for _, Part in ipairs(GearParts) do
+			local HalfHeight =
+				math.abs(Part.CFrame.RightVector.Y) * Part.Size.X * 0.5
+				+ math.abs(Part.CFrame.UpVector.Y) * Part.Size.Y * 0.5
+				+ math.abs(Part.CFrame.LookVector.Y) * Part.Size.Z * 0.5
+			local BottomY = Part.Position.Y - HalfHeight
+			if BottomY < LowestY then
+				LowestY = BottomY
+				LowestPart = Part
+			end
+		end
+
+		local Radius = math.clamp(
+			math.min(LowestPart.Size.X, LowestPart.Size.Z) * 0.5,
+			0.25,
+			0.4
+		)
+
+		local Contact = Instance.new("Part")
+		Contact.Name = "AeroGroundContact_" .. GearName
+		Contact.Shape = Enum.PartType.Ball
+		Contact.Size = Vector3.one * (Radius * 2)
+		Contact.CFrame = CFrame.new(
+			LowestPart.Position.X,
+			LowestY + Radius,
+			LowestPart.Position.Z
+		)
+		Contact.Transparency = 1
+		Contact.CastShadow = false
+		Contact.Anchored = false
+		Contact.Massless = true
+		Contact.CanCollide = true
+		Contact.CanTouch = false
+		Contact.CanQuery = false
+		Contact.CollisionGroup = LowestPart.CollisionGroup
+		Contact.CustomPhysicalProperties = PhysicalProperties.new(
+			0.01, 0.05, 0, 100, 100
+		)
+		Contact.Parent = Aircraft
+
+		local Weld = Instance.new("WeldConstraint")
+		Weld.Part0 = Root
+		Weld.Part1 = Contact
+		Weld.Parent = Contact
+
+		table.insert(GroundContacts, Contact)
+		ConfiguredContacts += 1
 	end
+
+	if ConfiguredContacts == 0 then
+		warn("Aero: No landing-ground contact points could be created.")
+		return false
+	end
+
+	print(string.format(
+		"Aero: Configured %d landing-ground contact points; visual airframe collisions disabled.",
+		ConfiguredContacts
+	))
+	return true, GroundContacts
 end
 
 local function CalculateWing(Aircraft, Wing)
@@ -159,7 +259,25 @@ local function CalculateWing(Aircraft, Wing)
 	return Results, LiftDirection
 end
 
-local function UpdatePitchControl(Task, Root, Wing1Results, Wing2Results)
+local function IsAircraftGrounded(Task)
+	for _, Contact in ipairs(Task.GroundContacts) do
+		if Contact.Parent then
+			local Radius = Contact.Size.Y * 0.5
+			local GroundHit = workspace:Raycast(
+				Contact.Position,
+				Vector3.new(0, -(Radius + 0.15), 0),
+				Task.GroundRaycastParams
+			)
+			if GroundHit then
+				return true
+			end
+		end
+	end
+
+	return false
+end
+
+local function UpdatePitchControl(Task, Root, Wing1, Wing1Results, Wing2Results, Airspeed, StallSpeed)
 	local DynamicPressure = 0
 	local ResultCount = 0
 
@@ -174,6 +292,21 @@ local function UpdatePitchControl(Task, Root, Wing1Results, Wing2Results)
 		DynamicPressure /= ResultCount
 	end
 
+	local Grounded = IsAircraftGrounded(Task)
+	local AircraftForward = -Wing1.CFrame.LookVector
+	local PitchAngle = math.asin(math.clamp(AircraftForward.Y, -1, 1))
+	local EffectivePitchInput = Task.PitchInput
+	local PitchInputAllowed = true
+
+	-- Keep pitch locked during the low-speed ground roll. Once near stall
+	-- speed, allow rotation to continue while the main gear still supports
+	-- the aircraft; otherwise the grounded check can deadlock takeoff.
+	if Grounded and EffectivePitchInput > 0
+		and Airspeed < StallSpeed * GROUND_PITCH_ENABLE_SPEED_FACTOR then
+		EffectivePitchInput = 0
+		PitchInputAllowed = false
+	end
+
 	-- AssemblyAngularVelocity is in world-space radians per second.
 	-- Project it onto the aircraft's local pitch axis.
 	local PitchAxis = Root.CFrame.RightVector
@@ -185,7 +318,7 @@ local function UpdatePitchControl(Task, Root, Wing1Results, Wing2Results)
 		math.max(DynamicPressure, 0) / PITCH_REFERENCE_DYNAMIC_PRESSURE
 	)
 	local TargetPitchRate = math.clamp(
-		Task.PitchInput * PITCH_CONTROL_RATE * PressureScale,
+		EffectivePitchInput * PITCH_CONTROL_RATE * PressureScale,
 		-MAX_PITCH_RATE,
 		MAX_PITCH_RATE
 	)
@@ -201,7 +334,8 @@ local function UpdatePitchControl(Task, Root, Wing1Results, Wing2Results)
 	Task.PitchTorque.Torque = PitchAxis * RobloxPitchMoment
 
 	local PitchMomentNewtons = RobloxPitchMoment * ROBLOX_TORQUE_TO_NEWTON_METERS
-	return PitchMomentNewtons, PitchRate, DynamicPressure, TargetPitchRate
+	return PitchMomentNewtons, PitchRate, DynamicPressure, TargetPitchRate,
+		Grounded, PitchInputAllowed, PitchAngle
 end
 
 local function UpdateAircraft(Task, DeltaTime)
@@ -217,6 +351,7 @@ local function UpdateAircraft(Task, DeltaTime)
 
 	local Velocity = Root.AssemblyLinearVelocity
 	local Speed = Velocity.Magnitude
+	local AirspeedMetersPerSecond = Speed * STUDS_TO_METERS
 	local Mass = Root.AssemblyMass
 	local MassKilograms = Mass * KILOGRAMS_PER_RMU
 	local WeightNewtons = MassKilograms * EARTH_GRAVITY
@@ -251,64 +386,94 @@ local function UpdateAircraft(Task, DeltaTime)
 		Task.BodyDragForce.Force = Vector3.zero
 	end
 
-	local Wings = Aircraft:FindFirstChild("Wings")
-	local Wing1 = Wings and Wings:FindFirstChild("Wing1")
-	local Wing2 = Wings and Wings:FindFirstChild("Wing2")
+	local Wing1 = Task.Wing1
+	local Wing2 = Task.Wing2
+	local Stabilizer1 = Task.Stabilizer1
+	local Stabilizer2 = Task.Stabilizer2
 
 	local Wing1Results, Wing1LiftDirection = CalculateWing(Aircraft, Wing1)
 	local Wing2Results, Wing2LiftDirection = CalculateWing(Aircraft, Wing2)
+	local Stabilizer1Results, Stabilizer1LiftDirection = CalculateWing(Aircraft, Stabilizer1)
+	local Stabilizer2Results, Stabilizer2LiftDirection = CalculateWing(Aircraft, Stabilizer2)
 
 	Task.Wing1Force.Force = Vector3.zero
 	Task.Wing2Force.Force = Vector3.zero
+	if Task.Stabilizer1Force then
+		Task.Stabilizer1Force.Force = Vector3.zero
+	end
+	if Task.Stabilizer2Force then
+		Task.Stabilizer2Force.Force = Vector3.zero
+	end
 
 	local TotalVerticalLiftNewtons = 0
 	local TotalLiftMagnitudeNewtons = 0
+	local StabilizerVerticalLiftNewtons = 0
+	local AerodynamicPitchMomentNewtons = 0
 
-	local function ApplyWingForce(ForceObject, Wing, Results, LiftDirection)
-		if not Results or not Wing then
+	local function ApplySurfaceForce(ForceObject, Surface, Results, LiftDirection, IsStabilizer)
+		if not ForceObject or not Results or not Surface then
 			return
 		end
 
-		local WingVelocity = Wing:GetVelocityAtPosition(Wing.Position)
+		local SurfaceVelocity = Surface:GetVelocityAtPosition(Surface.Position)
 		local Lift = LiftDirection * Results.Lift
 		local Drag = Vector3.zero
 
-		if WingVelocity.Magnitude > 0.1 then
-			Drag = -WingVelocity.Unit * Results.Drag
+		if SurfaceVelocity.Magnitude > 0.1 then
+			Drag = -SurfaceVelocity.Unit * Results.Drag
 		end
 
-		-- Forces are calculated in newtons. Convert them to RMU*stud/s^2
-		-- before applying them; keep the wing-centre moment arm.
-		ForceObject.Force = (Lift + Drag) * NEWTONS_TO_ROBLOX_FORCE
+		local AerodynamicForceNewtons = Lift + Drag
+
+		-- Apply lift at the real surface location. The aft stabilizers create
+		-- the opposing pitching moment that the previous wing-only model lacked.
+		ForceObject.Force = AerodynamicForceNewtons * NEWTONS_TO_ROBLOX_FORCE
+
+		local OffsetMeters = (Surface.Position - Root.AssemblyCenterOfMass) * STUDS_TO_METERS
+		local SurfaceMoment = OffsetMeters:Cross(AerodynamicForceNewtons)
+		AerodynamicPitchMomentNewtons += SurfaceMoment:Dot(Root.CFrame.RightVector)
+
 		TotalVerticalLiftNewtons += Lift.Y
 		TotalLiftMagnitudeNewtons += math.abs(Results.Lift)
+
+		if IsStabilizer then
+			StabilizerVerticalLiftNewtons += Lift.Y
+		end
 	end
 
-	ApplyWingForce(Task.Wing1Force, Wing1, Wing1Results, Wing1LiftDirection)
-	ApplyWingForce(Task.Wing2Force, Wing2, Wing2Results, Wing2LiftDirection)
+	ApplySurfaceForce(Task.Wing1Force, Wing1, Wing1Results, Wing1LiftDirection, false)
+	ApplySurfaceForce(Task.Wing2Force, Wing2, Wing2Results, Wing2LiftDirection, false)
+	ApplySurfaceForce(Task.Stabilizer1Force, Stabilizer1, Stabilizer1Results, Stabilizer1LiftDirection, true)
+	ApplySurfaceForce(Task.Stabilizer2Force, Stabilizer2, Stabilizer2Results, Stabilizer2LiftDirection, true)
 
-	local PitchMoment, PitchRate, DynamicPressure, TargetPitchRate =
-		UpdatePitchControl(Task, Root, Wing1Results, Wing2Results)
+	local PitchMoment, PitchRate, DynamicPressure, TargetPitchRate, Grounded, PitchInputAllowed, PitchAngle =
+		UpdatePitchControl(
+			Task, Root, Wing1, Wing1Results, Wing2Results,
+			AirspeedMetersPerSecond, StallSpeedMetersPerSecond
+		)
 
-	if DEBUG_PHYSICS then
+	Task.DebugAccumulator += DeltaTime
+	if DEBUG_PHYSICS and Task.DebugAccumulator >= DEBUG_INTERVAL then
+		Task.DebugAccumulator %= DEBUG_INTERVAL
 		local VerticalLiftNewtons = TotalVerticalLiftNewtons
 		local LiftRatio = WeightNewtons > 0
 			and VerticalLiftNewtons / WeightNewtons
 			or 0
-		local AirspeedMetersPerSecond = Speed * STUDS_TO_METERS
 		local AoA1 = Wing1Results and math.deg(Wing1Results.AoA) or 0
 		local AoA2 = Wing2Results and math.deg(Wing2Results.AoA) or 0
 		local CL1 = Wing1Results and Wing1Results.LiftCoefficient or 0
 		local CL2 = Wing2Results and Wing2Results.LiftCoefficient or 0
-		local Pitch = math.deg(math.asin(math.clamp(Root.CFrame.LookVector.Y, -1, 1)))
+		local Pitch = math.deg(PitchAngle)
 
 		print(string.format(
-			"[Aero] Speed=%.1fstud/s Airspeed=%.1fm/s Mass=%.1fkg WingArea=%.2fm^2 StallSpeed=%.1fm/s TargetSpeed=%.1fstud/s Throttle=%.2f Lift=%.1fN VerticalLift=%.1fN Weight=%.1fN Ratio=%.3f AoA1=%.2fdeg CL1=%.2f AoA2=%.2fdeg CL2=%.2f Pitch=%.2fdeg Vy=%.1fstud/s PitchInput=%.0f PitchMoment=%.1fNm PitchRate=%.2fdeg/s TargetPitchRate=%.2fdeg/s q=%.1fPa",
+			"[Aero] Speed=%.1fstud/s Airspeed=%.1fm/s Mass=%.1fkg WingArea=%.2fm^2 StallSpeed=%.1fm/s TargetSpeed=%.1fstud/s Throttle=%.2f Lift=%.1fN VerticalLift=%.1fN StabilizerLift=%.1fN Weight=%.1fN Ratio=%.3f AeroPitchMoment=%.1fNm AoA1=%.2fdeg CL1=%.2f AoA2=%.2fdeg CL2=%.2f Pitch=%.2fdeg Vy=%.1fstud/s PitchInput=%.0f PitchMoment=%.1fNm PitchRate=%.2fdeg/s TargetPitchRate=%.2fdeg/s q=%.1fPa Grounded=%s PitchAllowed=%s",
 			Speed, AirspeedMetersPerSecond, MassKilograms, Task.WingArea,
 			StallSpeedMetersPerSecond, TargetSpeedStudsPerSecond, Task.Throttle,
-			TotalLiftMagnitudeNewtons, VerticalLiftNewtons, WeightNewtons, LiftRatio,
+			TotalLiftMagnitudeNewtons, VerticalLiftNewtons, StabilizerVerticalLiftNewtons,
+			WeightNewtons, LiftRatio, AerodynamicPitchMomentNewtons,
 			AoA1, CL1, AoA2, CL2, Pitch, Velocity.Y, Task.PitchInput, PitchMoment,
-			math.deg(PitchRate), math.deg(TargetPitchRate), DynamicPressure
+			math.deg(PitchRate), math.deg(TargetPitchRate), DynamicPressure,
+			tostring(Grounded), tostring(PitchInputAllowed)
 		))
 	end
 
@@ -380,6 +545,16 @@ function AeroServer.AddTask(Player, Aircraft)
 	end
 
 	local Root = Aircraft.PrimaryPart
+	local Stabilizer1 = Aircraft:FindFirstChild("Stabilizer1")
+	local Stabilizer2 = Aircraft:FindFirstChild("Stabilizer2")
+
+	if Stabilizer1 and not Stabilizer1:IsA("BasePart") then
+		Stabilizer1 = nil
+	end
+	if Stabilizer2 and not Stabilizer2:IsA("BasePart") then
+		Stabilizer2 = nil
+	end
+
 	if Root.Anchored then
 		warn("Aero: Aircraft PrimaryPart is anchored; physics cannot move the aircraft.")
 		return false
@@ -391,14 +566,29 @@ function AeroServer.AddTask(Player, Aircraft)
 		return false
 	end
 
+	for _, Stabilizer in pairs({Stabilizer1, Stabilizer2}) do
+		if Stabilizer and Stabilizer.AssemblyRootPart ~= Root.AssemblyRootPart then
+			warn("Aero: Horizontal stabilizers must be connected to the PrimaryPart assembly.")
+			return false
+		end
+	end
+
 	AeroServer.RemoveTask(Player)
-	ConfigureLandingGear(Aircraft)
+	local LandingGearConfigured, GroundContacts = ConfigureLandingGear(Aircraft, Root)
+	if not LandingGearConfigured then
+		return false
+	end
 
 	local WingArea = Aerodynamics.GetS({Wing1, Wing2})
 	if WingArea <= 0 or WingArea == math.huge then
 		warn("Aero: Wing reference area must be greater than zero.")
 		return false
 	end
+
+	local GroundRaycastParams = RaycastParams.new()
+	GroundRaycastParams.FilterType = Enum.RaycastFilterType.Exclude
+	GroundRaycastParams.FilterDescendantsInstances = {Aircraft}
+	GroundRaycastParams.IgnoreWater = true
 
 	local PitchInertia = CalculatePitchInertia(Aircraft, Root)
 	if PitchInertia <= 0 or PitchInertia == math.huge then
@@ -408,6 +598,10 @@ function AeroServer.AddTask(Player, Aircraft)
 
 	local Task = {
 		Aircraft = Aircraft,
+		Wing1 = Wing1,
+		Wing2 = Wing2,
+		Stabilizer1 = Stabilizer1,
+		Stabilizer2 = Stabilizer2,
 		Throttle = 0,
 		ThrottleInput = 0,
 		IncreaseThrottleDown = false,
@@ -417,11 +611,22 @@ function AeroServer.AddTask(Player, Aircraft)
 		PitchDownDown = false,
 		PitchInertia = PitchInertia,
 		WingArea = WingArea,
+		DebugAccumulator = 0,
+		GroundContacts = GroundContacts,
+		GroundRaycastParams = GroundRaycastParams,
 		GravityCompensationForce = CreateForce(Root, "GravityCompensationForce", true),
 		ThrustForce = CreateForce(Root, "ThrustForce", true),
 		BodyDragForce = CreateForce(Root, "BodyDragForce", true),
-		Wing1Force = CreateForce(Wing1, "Wing1AerodynamicForce", true),
-		Wing2Force = CreateForce(Wing2, "Wing2AerodynamicForce", true),
+		-- Apply wing forces at each wing's attachment point so their
+		-- physical distance from the centre of mass can create moments.
+		Wing1Force = CreateForce(Wing1, "Wing1AerodynamicForce", false),
+		Wing2Force = CreateForce(Wing2, "Wing2AerodynamicForce", false),
+		Stabilizer1Force = Stabilizer1 and CreateForce(
+			Stabilizer1, "Stabilizer1AerodynamicForce", false
+		) or nil,
+		Stabilizer2Force = Stabilizer2 and CreateForce(
+			Stabilizer2, "Stabilizer2AerodynamicForce", false
+		) or nil,
 		PitchTorque = CreatePitchTorque(Root),
 	}
 
