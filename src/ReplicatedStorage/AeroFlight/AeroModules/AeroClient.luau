@@ -1,4 +1,3 @@
-
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local UserInputService = game:GetService("UserInputService")
@@ -6,19 +5,14 @@ local RunService = game:GetService("RunService")
 
 local AeroFlight = ReplicatedStorage:WaitForChild("AeroFlight")
 local AeroRemotes = AeroFlight:WaitForChild("AeroRemotes")
-
 local ThrottleInput = AeroRemotes:WaitForChild("ThrottleInput")
 
 local Player = Players.LocalPlayer
-
 local AeroClient = {}
 
 local Aircraft = nil
 local Connections = {}
-
-local TextLabel = Player.PlayerGui
-	:WaitForChild("ScreenGui")
-	:WaitForChild("TextLabel")
+local TextLabel = nil
 
 local Actions = {
 	[Enum.KeyCode.W] = "IncreaseThrottle",
@@ -33,14 +27,24 @@ local function DisconnectConnections()
 	for _, Connection in ipairs(Connections) do
 		Connection:Disconnect()
 	end
-
 	table.clear(Connections)
+end
+
+local function FindStatusLabel()
+	local PlayerGui = Player:FindFirstChildOfClass("PlayerGui")
+	if not PlayerGui then
+		return nil
+	end
+
+	local ScreenGui = PlayerGui:FindFirstChild("ScreenGui")
+	local Label = ScreenGui and ScreenGui:FindFirstChild("TextLabel")
+	return Label and Label:IsA("TextLabel") and Label or nil
 end
 
 function AeroClient.AddTask(ServerAircraft)
 	DisconnectConnections()
-
 	Aircraft = ServerAircraft
+	TextLabel = FindStatusLabel()
 
 	table.insert(Connections, UserInputService.InputBegan:Connect(function(Input, Processed)
 		if Processed then
@@ -48,7 +52,6 @@ function AeroClient.AddTask(ServerAircraft)
 		end
 
 		local Action = Actions[Input.KeyCode]
-
 		if Action then
 			SendInput(Action, true)
 		end
@@ -56,7 +59,6 @@ function AeroClient.AddTask(ServerAircraft)
 
 	table.insert(Connections, UserInputService.InputEnded:Connect(function(Input)
 		local Action = Actions[Input.KeyCode]
-
 		if Action then
 			SendInput(Action, false)
 		end
@@ -69,6 +71,9 @@ function AeroClient.AddTask(ServerAircraft)
 
 	table.insert(Connections, RunService.RenderStepped:Connect(function()
 		if not Aircraft or not Aircraft.Parent then
+			if TextLabel then
+				TextLabel.Text = "Aircraft unavailable"
+			end
 			return
 		end
 
@@ -77,13 +82,23 @@ function AeroClient.AddTask(ServerAircraft)
 			return
 		end
 
-		local ThrottlePercent = "Server controlled"
-		local Speed = math.round(Root.AssemblyLinearVelocity.Magnitude)
+		if not TextLabel or not TextLabel.Parent then
+			TextLabel = FindStatusLabel()
+		end
 
-		TextLabel.Text =
-			"Throttle: " .. ThrottlePercent ..
-			" | Speed: " .. Speed
+		if TextLabel then
+			local Speed = math.round(Root.AssemblyLinearVelocity.Magnitude)
+			TextLabel.Text = string.format("Throttle: Server controlled | Speed: %d", Speed)
+		end
 	end))
+end
+
+function AeroClient.Stop()
+	SendInput("IncreaseThrottle", false)
+	SendInput("DecreaseThrottle", false)
+	DisconnectConnections()
+	Aircraft = nil
+	TextLabel = nil
 end
 
 return AeroClient

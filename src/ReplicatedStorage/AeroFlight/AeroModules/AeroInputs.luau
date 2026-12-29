@@ -1,58 +1,72 @@
 export type tInput = Enum.KeyCode | Enum.UserInputType
 
 export type tConfigurations = {
-	IncreaseThrottle: tInput,
-	DecreaseThrottle: tInput,
+	IncreaseThrottle: tInput?,
+	DecreaseThrottle: tInput?,
 }
 
 export type tActionName = "IncreaseThrottle" | "DecreaseThrottle"
 
-local UIS = game:GetService("UserInputService")
-
+local UserInputService = game:GetService("UserInputService")
 local AeroInputs = {}
+
 local LocalConfigurations: tConfigurations = {}
 
 function AeroInputs.SetConfigurations(Configurations: tConfigurations)
-	LocalConfigurations = Configurations
+	assert(typeof(Configurations) == "table", "Configurations must be a table")
+	LocalConfigurations = table.clone(Configurations)
 end
 
-function AeroInputs.IsActionDown(ActionName: tActionName)
-	local k = LocalConfigurations[ActionName]
-	if not k then return false end
+function AeroInputs.IsActionDown(ActionName: tActionName): boolean
+	local Input = LocalConfigurations[ActionName]
+	if not Input then
+		return false
+	end
 
-	if k.EnumType == Enum.KeyCode then
-		return UIS:IsKeyDown(k)
-	elseif k.EnumType == Enum.UserInputType then
-		return UIS:IsMouseButtonPressed(k)
+	if Input.EnumType == Enum.KeyCode then
+		return UserInputService:IsKeyDown(Input)
+	elseif Input.EnumType == Enum.UserInputType then
+		return UserInputService:IsMouseButtonPressed(Input)
 	end
 
 	return false
 end
 
-function AeroInputs.Began(ActionName: tActionName, skipGameProcess, Callback: () -> ())
-	local Connection = UIS.InputBegan:Connect(function(Input, Processed)
-		if not skipGameProcess and Processed then return end
-		
-		if Input.KeyCode == LocalConfigurations[ActionName]
-			or Input.UserInputType == LocalConfigurations[ActionName] then
-			Callback()
-		end
-	end)
+local function MatchesInput(InputObject, ConfiguredInput)
+	if not ConfiguredInput then
+		return false
+	end
 
-	return Connection
+	return InputObject.KeyCode == ConfiguredInput
+		or InputObject.UserInputType == ConfiguredInput
 end
 
-function AeroInputs.Ended(ActionName: tActionName, skipGameProcess, Callback: () -> ())
-	local Connection = UIS.InputEnded:Connect(function(Input, Processed)
-		if not skipGameProcess and Processed then return end
-		
-		if Input.KeyCode == LocalConfigurations[ActionName]
-			or Input.UserInputType == LocalConfigurations[ActionName] then
+function AeroInputs.Began(ActionName: tActionName, SkipGameProcess: boolean?, Callback: () -> ())
+	assert(type(Callback) == "function", "Callback must be a function")
+
+	return UserInputService.InputBegan:Connect(function(Input, Processed)
+		if not SkipGameProcess and Processed then
+			return
+		end
+
+		if MatchesInput(Input, LocalConfigurations[ActionName]) then
 			Callback()
 		end
 	end)
+end
 
-	return Connection
+function AeroInputs.Ended(ActionName: tActionName, SkipGameProcess: boolean?, Callback: () -> ())
+	assert(type(Callback) == "function", "Callback must be a function")
+
+	return UserInputService.InputEnded:Connect(function(Input, Processed)
+		if not SkipGameProcess and Processed then
+			return
+		end
+
+		if MatchesInput(Input, LocalConfigurations[ActionName]) then
+			Callback()
+		end
+	end)
 end
 
 return AeroInputs
