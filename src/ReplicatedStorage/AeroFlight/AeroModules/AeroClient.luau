@@ -19,6 +19,8 @@ local Actions = {
 	[Enum.KeyCode.S] = "DecreaseThrottle",
 	[Enum.KeyCode.Up] = "PitchUp",
 	[Enum.KeyCode.Down] = "PitchDown",
+	[Enum.KeyCode.Q] = "YawLeft",
+	[Enum.KeyCode.E] = "YawRight",
 }
 
 local function SendInput(Action, IsDown)

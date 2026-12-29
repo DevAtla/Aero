@@ -3,7 +3,7 @@ local Aerodynamics = {}
 local CD0 = 0.025
 local INDUCED_DRAG_FACTOR = 0.05
 local POST_STALL_DRAG_COEFFICIENT = 1.2
-local MAX_LIFT_COEFFICIENT = 1.2
+local MAX_LIFT_COEFFICIENT = 1.6
 local LIFT_CURVE_SLOPE = 2 * math.pi
 local ZERO_LIFT_ANGLE = math.rad(-2)
 local STALL_ANGLE = math.rad(15)
@@ -75,7 +75,10 @@ function Aerodynamics.GetLiftCoefficient(AoA)
 	local PostStallLift = MAX_LIFT_COEFFICIENT
 		* math.exp(-(AbsoluteAoA - STALL_ANGLE) / POST_STALL_DECAY_ANGLE)
 
-	return math.sign(EffectiveAoA) * PostStallLift
+	-- A stalled wing still makes some lift, like a flat plate (peaks near 45 deg).
+	local FlatPlateLift = 1.1 * math.sin(2 * AbsoluteAoA)
+
+	return math.sign(EffectiveAoA) * math.max(PostStallLift, FlatPlateLift)
 end
 
 function Aerodynamics.GetDragCoefficient(CL, AoA)

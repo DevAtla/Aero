@@ -24,27 +24,37 @@ local EARTH_GRAVITY = 9.81
 local EARTH_GRAVITY_STUDS = EARTH_GRAVITY / STUDS_TO_METERS
 
 local MAX_SPEED = 300
-local ACCELERATION = 50
+local ACCELERATION = 150
 local MINIMUM_SPEED_MARGIN = 1.35
 
 -- Pitch input requests a bounded target pitch rate. The controller converts
 -- rate error to angular acceleration, then multiplies by pitch inertia.
 -- Pitch inertia is in RMU*stud^2; angular acceleration is in rad/s^2.
 local PITCH_REFERENCE_DYNAMIC_PRESSURE = 1000
-local PITCH_CONTROL_RATE = math.rad(4)
-local MAX_PITCH_RATE = math.rad(8)
-local PITCH_RATE_RESPONSE = 8
-local MAX_PITCH_ACCELERATION = math.rad(30)
+local PITCH_CONTROL_RATE = math.rad(20)
+local MAX_PITCH_RATE = math.rad(30)
+local PITCH_RATE_RESPONSE = 18
+local MAX_PITCH_ACCELERATION = math.rad(150)
 
 -- Prevent rotation during the low-speed ground roll. Once enabled, ground
 -- pitch input targets the AoA required to support the aircraft's weight.
 local GROUND_PITCH_ENABLE_SPEED_FACTOR = 0.95
-local GROUND_LIFT_MARGIN = 1.05
+local GROUND_LIFT_MARGIN = 1.6
 local GROUND_AOA_RESPONSE = 2
 local GROUND_MINIMUM_AOA = math.rad(2)
 local GROUND_MAXIMUM_AOA = math.rad(12)
 local ZERO_LIFT_ANGLE = math.rad(-2)
 local LIFT_CURVE_SLOPE = 2 * math.pi
+
+-- Aerodynamic sideforce coefficients for the twin vertical fins.
+local FIN_DIRECTIONAL_STABILITY = 2.4
+local FIN_RUDDER_AUTHORITY = 0.85
+local MAX_SIDESLIP_ANGLE = math.rad(35)
+
+-- Additional body-axis damping; surface forces also create natural damping.
+local ROLL_DAMPING_COEFFICIENT = 0.18
+local PITCH_DAMPING_COEFFICIENT = 0.12
+local YAW_DAMPING_COEFFICIENT = 0.16
 
 local DEBUG_PHYSICS = true
 local DEBUG_INTERVAL = 0.1
@@ -80,8 +90,23 @@ local function CreatePitchTorque(Root)
 	return Torque
 end
 
-local function CalculatePitchInertia(Aircraft, Root)
-	local PitchAxis = Root.CFrame.RightVector
+local function CreateYawTorque(Root)
+	local Attachment = Instance.new("Attachment")
+	Attachment.Name = "YawTorqueAttachment"
+	Attachment.Parent = Root
+
+	local Torque = Instance.new("Torque")
+	Torque.Name = "YawControlTorque"
+	Torque.Attachment0 = Attachment
+	Torque.RelativeTo = Enum.ActuatorRelativeTo.World
+	Torque.Torque = Vector3.zero
+	Torque.Parent = Root
+
+	return Torque
+end
+
+local function CalculateAxisInertia(Aircraft, Root, Axis)
+	local RotationAxis = Axis
 	local CenterOfMass = Root.AssemblyCenterOfMass
 	local Inertia = 0
 	local AssemblyRoot = Root.AssemblyRootPart
@@ -95,16 +120,16 @@ local function CalculatePitchInertia(Aircraft, Root)
 				local PartUp = Part.CFrame.UpVector
 				local PartLook = Part.CFrame.LookVector
 
-				-- Project each part's box inertia onto the aircraft pitch axis.
+				-- Project each part's box inertia onto the requested rotation axis.
 				local PartInertia = PartMass / 12 * (
-					(Size.Y * Size.Y + Size.Z * Size.Z) * PartRight:Dot(PitchAxis) ^ 2
-					+ (Size.X * Size.X + Size.Z * Size.Z) * PartUp:Dot(PitchAxis) ^ 2
-					+ (Size.X * Size.X + Size.Y * Size.Y) * PartLook:Dot(PitchAxis) ^ 2
+					(Size.Y * Size.Y + Size.Z * Size.Z) * PartRight:Dot(RotationAxis) ^ 2
+					+ (Size.X * Size.X + Size.Z * Size.Z) * PartUp:Dot(RotationAxis) ^ 2
+					+ (Size.X * Size.X + Size.Y * Size.Y) * PartLook:Dot(RotationAxis) ^ 2
 				)
 
 				-- Parallel-axis contribution from the part center to assembly COM.
 				local Offset = Part.Position - CenterOfMass
-				local ParallelAxisInertia = PartMass * Offset:Cross(PitchAxis).Magnitude ^ 2
+				local ParallelAxisInertia = PartMass * Offset:Cross(RotationAxis).Magnitude ^ 2
 
 				Inertia += PartInertia + ParallelAxisInertia
 			end
@@ -255,7 +280,7 @@ local function CalculateWing(Aircraft, Wing)
 	local LiftDirection = WingUp - RelativeWind * WingUp:Dot(RelativeWind)
 	if LiftDirection.Magnitude > 1e-4 then
 		LiftDirection = LiftDirection.Unit
-		if LiftDirection:Dot(Aircraft.PrimaryPart.CFrame.UpVector) < 0 then
+		if LiftDirection:Dot(WingUp) < 0 then
 			LiftDirection = -LiftDirection
 		end
 	else
@@ -263,6 +288,89 @@ local function CalculateWing(Aircraft, Wing)
 	end
 
 	return Results, LiftDirection
+end
+
+local function CalculateFinArea(Fin)
+	if not Fin or not Fin:IsA("BasePart") then
+		return 0
+	end
+	-- The fin's broad surface is its local Y-Z plane.
+	return Fin.Size.Y * Fin.Size.Z * STUDS_TO_METERS ^ 2
+end
+
+local function UpdateVerticalFins(Task, AirDensity)
+	local AircraftForward = -Task.Wing1.CFrame.LookVector
+	local AircraftRight = Task.Wing1.CFrame.RightVector
+	local WeightedBeta = 0
+	local TotalArea = 0
+	local WeightedPressure = 0
+
+	for _, Fin in ipairs({Task.Fin1, Task.Fin2}) do
+		if Fin and Fin.Parent then
+			local FinVelocity = Fin:GetVelocityAtPosition(Fin.Position)
+			local ForwardSpeed = FinVelocity:Dot(AircraftForward)
+			local SideSpeed = FinVelocity:Dot(AircraftRight)
+			local Airspeed = FinVelocity.Magnitude * STUDS_TO_METERS
+			local DynamicPressure = 0.5 * AirDensity * Airspeed * Airspeed
+			local Area = CalculateFinArea(Fin)
+			local Beta = 0
+			local SideForce = 0
+
+			-- The fin model is defined for normal forward airflow. Do not let
+			-- reverse airflow or near-zero forward speed invert the rudder and
+			-- weathercock signs; the fins produce no modeled sideforce there.
+			if ForwardSpeed > 1 then
+				Beta = math.clamp(
+					math.atan2(SideSpeed, ForwardSpeed),
+					-MAX_SIDESLIP_ANGLE,
+					MAX_SIDESLIP_ANGLE
+				)
+				local SideForceCoefficient = -FIN_DIRECTIONAL_STABILITY * Beta
+					+ FIN_RUDDER_AUTHORITY * Task.YawInput
+				SideForce = DynamicPressure * Area * SideForceCoefficient
+			end
+			local ForceObject = Task.FinForces[Fin]
+			if ForceObject then
+				-- Positive yaw input commands nose-left: rightward force at
+				-- the aft fins creates that yaw moment through the lever arm.
+				ForceObject.Force = AircraftRight * SideForce * NEWTONS_TO_ROBLOX_FORCE
+			end
+
+			WeightedBeta += Beta * Area
+			WeightedPressure += DynamicPressure * Area
+			TotalArea += Area
+		end
+	end
+
+	return WeightedBeta / math.max(TotalArea, 1e-4),
+		WeightedPressure / math.max(TotalArea, 1e-4)
+end
+
+local function ApplyRotationalDamping(Task, Root, DynamicPressure, Airspeed)
+	if DynamicPressure <= 0 or Airspeed <= 1 then
+		Task.YawTorque.Torque = Vector3.zero
+		return
+	end
+
+	local Forward = -Task.Wing1.CFrame.LookVector
+	local Right = -Task.Wing1.CFrame.RightVector
+	local Up = Task.Wing1.CFrame.UpVector
+	local AngularVelocity = Root.AssemblyAngularVelocity
+	local RollRate = AngularVelocity:Dot(Forward)
+	local PitchRate = AngularVelocity:Dot(Right)
+	local YawAxis = -Up
+	local YawRate = AngularVelocity:Dot(YawAxis)
+	local Speed = math.max(Airspeed, 1)
+
+	local RollMoment = DynamicPressure * Task.WingArea * Task.WingSpan ^ 2
+		* ROLL_DAMPING_COEFFICIENT * RollRate / (2 * Speed)
+	local PitchMoment = DynamicPressure * Task.WingArea * Task.MeanChord ^ 2
+		* PITCH_DAMPING_COEFFICIENT * PitchRate / (2 * Speed)
+	local YawMoment = DynamicPressure * Task.WingArea * Task.WingSpan ^ 2
+		* YAW_DAMPING_COEFFICIENT * YawRate / (2 * Speed)
+
+	local TorqueNewtons = -Forward * RollMoment - Right * PitchMoment - YawAxis * YawMoment
+	Task.YawTorque.Torque = TorqueNewtons / ROBLOX_TORQUE_TO_NEWTON_METERS
 end
 
 local function IsAircraftGrounded(Task)
@@ -341,10 +449,9 @@ local function UpdatePitchControl(
 
 	if Task.GroundRotationActive and Task.PitchInput > 0
 		and EffectivePitchInput > 0 then
-		-- Estimate the AoA needed for 105% of aircraft weight using the
-		-- combined main-wing and tail reference areas. This prevents the
-		-- ground input from commanding an unlimited nose-up rotation.
-		local EffectiveArea = math.max(Task.AerodynamicArea, 1)
+		-- Estimate the AoA needed for the configured lift margin using the
+		-- main-wing reference area. This prevents unlimited nose-up rotation.
+		local EffectiveArea = math.max(Task.WingArea, 1)
 		local RequiredLiftCoefficient =
 			(WeightNewtons * GROUND_LIFT_MARGIN)
 			/ math.max(DynamicPressure * EffectiveArea, 1)
@@ -393,10 +500,10 @@ local function UpdatePitchControl(
 	-- pitch-rate target produces zero control torque even when the wings and
 	-- stabilizers are actively pitching the aircraft nose-down or nose-up.
 	-- Convert the aerodynamic moment from N*m to Roblox torque units.
-	local AerodynamicPitchMomentRoblox =
-		AerodynamicPitchMomentNewtons / ROBLOX_TORQUE_TO_NEWTON_METERS
-	local RobloxPitchMoment =
-		Task.PitchInertia * DesiredPitchAcceleration - AerodynamicPitchMomentRoblox
+	-- Leave aerodynamic pitching moments active. The controller adds the
+	-- pilot-commanded acceleration instead of cancelling the airframe's
+	-- natural response, which previously made it feel unnaturally rigid.
+	local RobloxPitchMoment = Task.PitchInertia * DesiredPitchAcceleration
 	-- Help the nose rotate around the main wheels during takeoff
 	if Grounded and Task.GroundRotationActive then
 		local MainGear = Vector3.zero
@@ -411,9 +518,13 @@ local function UpdatePitchControl(
 		if Count > 0 then
 			MainGear /= Count
 			local Forward = -Wing1.CFrame.LookVector
-			local FlatForward = Vector3.new(Forward.X, 0, Forward.Z).Unit
-			local Distance = (Root.AssemblyCenterOfMass - MainGear):Dot(FlatForward)
-			RobloxPitchMoment += Root.AssemblyMass * EARTH_GRAVITY_STUDS * math.max(Distance, 0)
+			local FlatForward = Vector3.new(Forward.X, 0, Forward.Z)
+			if FlatForward.Magnitude > 1e-4 then
+				FlatForward = FlatForward.Unit
+				local Distance = (Root.AssemblyCenterOfMass - MainGear):Dot(FlatForward)
+				RobloxPitchMoment += Root.AssemblyMass
+					* EARTH_GRAVITY_STUDS * math.max(Distance, 0)
+			end
 		end
 	end
 
@@ -462,8 +573,12 @@ local function UpdateAircraft(Task, DeltaTime)
 		0, 1
 	)
 
+	local AircraftForward = -Wing1.CFrame.LookVector
+	local AircraftRight = Wing1.CFrame.RightVector
+	local AircraftUp = Wing1.CFrame.UpVector
+
 	Task.ThrustForce.Force =
-		Root.CFrame.LookVector * Mass * ACCELERATION * Task.Throttle
+		AircraftForward * Mass * ACCELERATION * Task.Throttle
 
 	if Speed > 0.1 then
 		Task.BodyDragForce.Force =
@@ -474,6 +589,12 @@ local function UpdateAircraft(Task, DeltaTime)
 
 	local Wing1 = Task.Wing1
 	local Wing2 = Task.Wing2
+
+	-- Modest fuselage side resistance; the tail fins provide directional stability.
+	local SideAxis = AircraftRight
+	local SideSpeed = Velocity:Dot(SideAxis)
+	local SideAcceleration = math.clamp(-SideSpeed * 0.35, -20, 20)
+	Task.BodyDragForce.Force += SideAxis * Mass * SideAcceleration
 	local Stabilizer1 = Task.Stabilizer1
 	local Stabilizer2 = Task.Stabilizer2
 
@@ -481,6 +602,18 @@ local function UpdateAircraft(Task, DeltaTime)
 	local Wing2Results, Wing2LiftDirection = CalculateWing(Aircraft, Wing2)
 	local Stabilizer1Results, Stabilizer1LiftDirection = CalculateWing(Aircraft, Stabilizer1)
 	local Stabilizer2Results, Stabilizer2LiftDirection = CalculateWing(Aircraft, Stabilizer2)
+
+	local AverageDynamicPressure = 0
+	local DynamicPressureCount = 0
+	for _, Results in ipairs({Wing1Results, Wing2Results, Stabilizer1Results, Stabilizer2Results}) do
+		if Results then
+			AverageDynamicPressure += Results.DynamicPressure
+			DynamicPressureCount += 1
+		end
+	end
+	if DynamicPressureCount > 0 then
+		AverageDynamicPressure /= DynamicPressureCount
+	end
 
 	Task.Wing1Force.Force = Vector3.zero
 	Task.Wing2Force.Force = Vector3.zero
@@ -532,6 +665,16 @@ local function UpdateAircraft(Task, DeltaTime)
 	ApplySurfaceForce(Task.Stabilizer1Force, Stabilizer1, Stabilizer1Results, Stabilizer1LiftDirection, true)
 	ApplySurfaceForce(Task.Stabilizer2Force, Stabilizer2, Stabilizer2Results, Stabilizer2LiftDirection, true)
 
+	-- The vertical fins generate weathercock stability and rudder response.
+	-- Since they sit above and behind the centre of mass, their actual
+	-- sideforce naturally couples yaw and roll without an arbitrary torque.
+	local SideslipAngle, FinDynamicPressure = UpdateVerticalFins(Task, AirDensity)
+	local ReferenceDynamicPressure = AverageDynamicPressure
+	if FinDynamicPressure > 0 then
+		ReferenceDynamicPressure = (ReferenceDynamicPressure + FinDynamicPressure) * 0.5
+	end
+	ApplyRotationalDamping(Task, Root, ReferenceDynamicPressure, AirspeedMetersPerSecond)
+
 	local PitchMoment, PitchRate, DynamicPressure, TargetPitchRate,
 		Grounded, PitchInputAllowed, PitchAngle, GroundTargetAoA =
 		UpdatePitchControl(
@@ -539,6 +682,13 @@ local function UpdateAircraft(Task, DeltaTime)
 			AirspeedMetersPerSecond, StallSpeedMetersPerSecond,
 			WeightNewtons, AerodynamicPitchMomentNewtons
 		)
+
+	-- Yaw is now generated by aerodynamic force at the tail, not a direct
+	-- angular-rate motor. The value is retained for telemetry only.
+	local YawAxis = -AircraftUp
+	local YawRate = Root.AssemblyAngularVelocity:Dot(YawAxis)
+	local TargetYawRate = Task.YawInput * FIN_RUDDER_AUTHORITY
+		* math.clamp(Speed / 15, 0, 1)
 
 	Task.DebugAccumulator += DeltaTime
 	if DEBUG_PHYSICS and Task.DebugAccumulator >= DEBUG_INTERVAL then
@@ -554,7 +704,7 @@ local function UpdateAircraft(Task, DeltaTime)
 		local Pitch = math.deg(PitchAngle)
 
 		print(string.format(
-			"[Aero] Speed=%.1fstud/s Airspeed=%.1fm/s Mass=%.1fkg WingArea=%.2fm^2 StallSpeed=%.1fm/s TargetSpeed=%.1fstud/s Throttle=%.2f Lift=%.1fN VerticalLift=%.1fN StabilizerLift=%.1fN Weight=%.1fN Ratio=%.3f AeroPitchMoment=%.1fNm AoA1=%.2fdeg CL1=%.2f AoA2=%.2fdeg CL2=%.2f Pitch=%.2fdeg GroundTargetAoA=%.2fdeg Vy=%.1fstud/s PitchInput=%.0f PitchMoment=%.1fNm PitchRate=%.2fdeg/s TargetPitchRate=%.2fdeg/s q=%.1fPa Grounded=%s PitchAllowed=%s",
+			"[Aero] Speed=%.1fstud/s Airspeed=%.1fm/s Mass=%.1fkg WingArea=%.2fm^2 StallSpeed=%.1fm/s TargetSpeed=%.1fstud/s Throttle=%.2f Lift=%.1fN VerticalLift=%.1fN StabilizerLift=%.1fN Weight=%.1fN Ratio=%.3f AeroPitchMoment=%.1fNm AoA1=%.2fdeg CL1=%.2f AoA2=%.2fdeg CL2=%.2f Pitch=%.2fdeg GroundTargetAoA=%.2fdeg Vy=%.1fstud/s PitchInput=%.0f PitchMoment=%.1fNm PitchRate=%.2fdeg/s TargetPitchRate=%.2fdeg/s q=%.1fPa Grounded=%s PitchAllowed=%s YawInput=%.0f YawRate=%.2fdeg/s RudderCommand=%.2f Beta=%.2fdeg",
 			Speed, AirspeedMetersPerSecond, MassKilograms, Task.WingArea,
 			StallSpeedMetersPerSecond, TargetSpeedStudsPerSecond, Task.Throttle,
 			TotalLiftMagnitudeNewtons, VerticalLiftNewtons, StabilizerVerticalLiftNewtons,
@@ -563,7 +713,8 @@ local function UpdateAircraft(Task, DeltaTime)
 			GroundTargetAoA and math.deg(GroundTargetAoA) or 0,
 			Velocity.Y, Task.PitchInput, PitchMoment,
 			math.deg(PitchRate), math.deg(TargetPitchRate), DynamicPressure,
-			tostring(Grounded), tostring(PitchInputAllowed)
+			tostring(Grounded), tostring(PitchInputAllowed), Task.YawInput,
+			math.deg(YawRate), TargetYawRate, math.deg(SideslipAngle)
 		))
 	end
 
@@ -637,12 +788,20 @@ function AeroServer.AddTask(Player, Aircraft)
 	local Root = Aircraft.PrimaryPart
 	local Stabilizer1 = Aircraft:FindFirstChild("Stabilizer1")
 	local Stabilizer2 = Aircraft:FindFirstChild("Stabilizer2")
+	local Fin1 = Aircraft:FindFirstChild("Fin1")
+	local Fin2 = Aircraft:FindFirstChild("Fin2")
 
 	if Stabilizer1 and not Stabilizer1:IsA("BasePart") then
 		Stabilizer1 = nil
 	end
 	if Stabilizer2 and not Stabilizer2:IsA("BasePart") then
 		Stabilizer2 = nil
+	end
+	if Fin1 and not Fin1:IsA("BasePart") then Fin1 = nil end
+	if Fin2 and not Fin2:IsA("BasePart") then Fin2 = nil end
+	if not Fin1 or not Fin2 then
+		warn("Aero: Fighter requires both vertical tail fins (Fin1 and Fin2).")
+		return false
 	end
 
 	if Root.Anchored then
@@ -662,6 +821,12 @@ function AeroServer.AddTask(Player, Aircraft)
 			return false
 		end
 	end
+	for _, Fin in ipairs({Fin1, Fin2}) do
+		if Fin.AssemblyRootPart ~= Root.AssemblyRootPart then
+			warn("Aero: Vertical tail fins must be connected to the PrimaryPart assembly.")
+			return false
+		end
+	end
 
 	AeroServer.RemoveTask(Player)
 	local LandingGearConfigured, GroundContacts = ConfigureLandingGear(Aircraft, Root)
@@ -670,15 +835,6 @@ function AeroServer.AddTask(Player, Aircraft)
 	end
 
 	local WingArea = Aerodynamics.GetS({Wing1, Wing2})
-	local StabilizerArea = 0
-	if Stabilizer1 then
-		StabilizerArea += Aerodynamics.GetS({Stabilizer1})
-	end
-	if Stabilizer2 then
-		StabilizerArea += Aerodynamics.GetS({Stabilizer2})
-	end
-	local AerodynamicArea = WingArea + StabilizerArea
-
 	if WingArea <= 0 or WingArea == math.huge then
 		warn("Aero: Wing reference area must be greater than zero.")
 		return false
@@ -689,9 +845,22 @@ function AeroServer.AddTask(Player, Aircraft)
 	GroundRaycastParams.FilterDescendantsInstances = {Aircraft}
 	GroundRaycastParams.IgnoreWater = true
 
-	local PitchInertia = CalculatePitchInertia(Aircraft, Root)
+	local WingSpan = (Wing1.Size.X + Wing2.Size.X) * STUDS_TO_METERS * 0.5
+	local MeanChord = WingArea / math.max(WingSpan, 1e-3)
+	local FinArea = CalculateFinArea(Fin1) + CalculateFinArea(Fin2)
+	if FinArea <= 0 then
+		warn("Aero: Vertical fin area must be greater than zero.")
+		return false
+	end
+
+	local PitchInertia = CalculateAxisInertia(Aircraft, Root, Wing1.CFrame.RightVector)
+	local YawInertia = CalculateAxisInertia(Aircraft, Root, Wing1.CFrame.UpVector)
 	if PitchInertia <= 0 or PitchInertia == math.huge then
 		warn("Aero: Could not calculate a valid pitch inertia for the aircraft assembly.")
+		return false
+	end
+	if YawInertia <= 0 or YawInertia == math.huge then
+		warn("Aero: Could not calculate a valid yaw inertia for the aircraft assembly.")
 		return false
 	end
 
@@ -701,17 +870,25 @@ function AeroServer.AddTask(Player, Aircraft)
 		Wing2 = Wing2,
 		Stabilizer1 = Stabilizer1,
 		Stabilizer2 = Stabilizer2,
+		Fin1 = Fin1,
+		Fin2 = Fin2,
+		FinArea = FinArea,
+		WingSpan = WingSpan,
+		MeanChord = MeanChord,
 		Throttle = 0,
 		ThrottleInput = 0,
 		IncreaseThrottleDown = false,
 		DecreaseThrottleDown = false,
 		PitchInput = 0,
+		YawInput = 0,
+		YawLeftDown = false,
+		YawRightDown = false,
 		PitchUpDown = false,
 		GroundRotationActive = false,
 		PitchDownDown = false,
 		PitchInertia = PitchInertia,
+		YawInertia = YawInertia,
 		WingArea = WingArea,
-		AerodynamicArea = AerodynamicArea,
 		DebugAccumulator = 0,
 		GroundContacts = GroundContacts,
 		GroundRaycastParams = GroundRaycastParams,
@@ -728,7 +905,12 @@ function AeroServer.AddTask(Player, Aircraft)
 		Stabilizer2Force = Stabilizer2 and CreateForce(
 			Stabilizer2, "Stabilizer2AerodynamicForce", false
 		) or nil,
+		FinForces = {
+			[Fin1] = CreateForce(Fin1, "Fin1SideForce", false),
+			[Fin2] = CreateForce(Fin2, "Fin2SideForce", false),
+		},
 		PitchTorque = CreatePitchTorque(Root),
+		YawTorque = CreateYawTorque(Root),
 	}
 
 	Tasks[Player] = Task
@@ -759,6 +941,10 @@ function AeroServer.SetThrottleInput(Player, Action, IsDown)
 		Task.PitchUpDown = IsDown
 	elseif Action == "PitchDown" then
 		Task.PitchDownDown = IsDown
+	elseif Action == "YawLeft" then
+		Task.YawLeftDown = IsDown
+	elseif Action == "YawRight" then
+		Task.YawRightDown = IsDown
 	else
 		return
 	end
@@ -770,6 +956,11 @@ function AeroServer.SetThrottleInput(Player, Action, IsDown)
 	Task.PitchInput =
 		(Task.PitchUpDown and 1 or 0)
 		- (Task.PitchDownDown and 1 or 0)
+
+	-- Positive input requests nose-left; the controller applies torque around -Up.
+	Task.YawInput =
+		(Task.YawLeftDown and 1 or 0)
+		- (Task.YawRightDown and 1 or 0)
 end
 
 function AeroServer.GetTask(Player)
@@ -790,3 +981,4 @@ end
 Players.PlayerRemoving:Connect(AeroServer.RemovePlayer)
 
 return AeroServer
+	
